@@ -38,7 +38,7 @@
     "jose": "^6.2.12",
     "jspdf": "^4.2.1",
     "pg": "^8.23.1",
-    "preline": "^5.0.0",
+    "preline": "^5.1.0",
     "tailwindcss": "^4.3.3"
   },
   "devDependencies": {
