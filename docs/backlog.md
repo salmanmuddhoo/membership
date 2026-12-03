@@ -5109,6 +5109,13 @@ name (`rolesHoldingPermission`, `src/lib/access/holders.ts`).
   request cannot be submitted until there is none. A minor's guardian
   cannot be changed on screen today, so the block lasts until the minor
   leaves or reaches majority.
+- **A guardian resigns with their minors, last** (officer request, 27
+  November 2026): the guardian's resignation may start once every minor
+  member in their care has a resignation submitted; a minor non-member or
+  a minor's application still blocks, as above. The President approves
+  each minor's resignation first: the guardian's is refused at approval,
+  and again at payout or when paid at once, until every one of theirs is
+  approved (`wardsStillToResign`, `members/guardian.ts`).
 - **A demised claim is for members only; a non-member's balances go to
   their nominee** (business decisions). A non-member — a customer, or a
   resigned member still holding an HSA or Investment — has no Demised
@@ -6003,3 +6010,84 @@ Officer direction, 14 October 2026.
   to SharePoint as `members-before-reset-<day>-<hhmm>.xlsx` before anything
   is removed; if it cannot be saved, nothing is removed. The nightly trim
   never deletes it (`backupBeforeReset`, `src/lib/migration/backup.ts`).
+
+---
+
+### Staff access hours
+
+Officer request, 26 November 2026.
+
+- **Closed hours:** Configuration → Staff access hours sets a daily window,
+  Mauritius time (`access.closed_hours`, migration 0131), e.g. 17:00 to
+  07:00; a window past midnight is read as one. Blank, as it ships, leaves
+  the system open all day. Inside the window a staff session ends at its
+  next request — signed out on the trail, `access.out_of_hours` recorded —
+  and the sign-in page says when the system is closed
+  (`src/lib/access/hours.ts`, `src/middleware.ts`).
+- **Not held to it:** the System Administrator role, so the window can
+  never lock everyone out of the screen that sets it, and any account
+  marked "Allowed outside staff access hours" on Staff accounts
+  (`app_user.out_of_hours_access`, audited as `user.out_of_hours_changed`).
+  The member app and the public API are not staff sessions and are not
+  affected.
+
+---
+
+### Signed Withdrawal Form
+
+Officer request, 26 November 2026.
+
+- **Every withdrawal at the counter** starts as a draft: the officer fills
+  the withdrawal form as before, Next opens the Withdrawal Form the client
+  signs on screen, filed against the transaction (document type
+  `withdrawal_form`, migration 0132), and Submit sends it on — to the
+  Secretary's review when the matrix routes it, or paid out at once below
+  the band (`src/lib/ledger/withdrawal-requests.ts`, `/withdrawals/<id>`).
+  Every check runs at the start and again at the submission.
+- **The signed amount holds:** a returned withdrawal with a signed form
+  cannot be resubmitted for a different amount.
+- **Not affected:** a withdrawal requested in the member app or through the
+  staff API is recorded in one act as before; nobody is at a counter to
+  sign.
+
+---
+
+### A nominee per account; a death claim split by nominee
+
+Officer request, 26 November 2026.
+
+- **Opening a further account** (Hajj Savings, Investment) for an existing
+  member or non-member: the application page asks for its nominee — the
+  one on the holder's Shares and MSA, or a different person with the
+  nominee fields the holder's membership type captures
+  (`src/lib/applications/account-nominee.ts`; written as the application's
+  own nominee party). The printed form shows the account's nominee. The
+  panel saves as the officer types, however far it is filled in; Next
+  saves it in full (every mandatory field) and goes on to the signature
+  step, and submission refuses a different nominee left incomplete
+  (`accountNomineeProblems`).
+- **The member page** shows a separate nominee card for each open account
+  with a nominee of its own, titled with the accounts each covers
+  ("Nominee · Shares, MSA", "Nominee · HSA0206"); when every account goes to
+  one nominee it reads "Nominee" as before (`accountNomineeSplit`). An
+  account's own nominee is corrected there as the holder's own is — with
+  `member.edit_all_details`, checked with the holder's nominee fields — and
+  saved on the account's application (`PATCH /api/v1/members/{id}/contact`
+  with `accountApplicationId`).
+- **On a death claim to the nominee** (a member's demised claim, or a
+  non-member's closure on death), each nominee is paid what their accounts
+  hold; the Takaful benefit goes with the founding nominee
+  (`src/lib/ledger/nominee-payouts.ts`). The claim page and the transaction
+  page show the split; at disbursement the Treasurer gives one reference
+  (cheque number) per nominee, and what each was paid is kept on the
+  transaction (`transaction.payouts`, migration 0133) and in the nightly
+  transactions backup. A claim paid to another person in full, and a
+  resignation, are paid in one as before.
+- Every screen of a split claim says so: the start page lists each
+  nominee with what they receive, the claim reads "To 2 nominees", the
+  claimant reads "Nominees", and the receipt (screen and PDF) has one Paid
+  to line per nominee with their amount and cheque number
+  (`paidToEachNominee`).
+- A claim split between nominees must go through an approval chain (as
+  seeded): one configured to post at once is refused, since it would never
+  reach the disbursement that records each payment.
