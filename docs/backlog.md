@@ -6091,3 +6091,35 @@ Officer request, 26 November 2026.
 - A claim split between nominees must go through an approval chain (as
   seeded): one configured to post at once is refused, since it would never
   reach the disbursement that records each payment.
+
+---
+
+### Combining a non-member record into a member
+
+Officer request, 9 December 2026.
+
+- **Two records for one person** — a minor member with no NIC on file, and
+  the same child as a non-member holding a Hajj Savings account with the
+  NIC — are combined from the member's page (Accounts → Combine records,
+  `/members/<id>/combine`), with `member.edit_all_details`.
+- **Only the same person:** the name and surname must match (case and
+  spacing aside), and the NICs must be the same where both records have
+  one. Only such records are offered; another is refused, naming what
+  differs. A clash (the member already holds an open account of the same
+  type) or anything still on its way on the non-member (a transaction, an
+  application, a guardian change) stops it too.
+- **What it does** (`src/lib/members/combine.ts`): the non-member's
+  accounts move to the member with their own numbers; the member's blank
+  details are filled from the non-member's (the NIC), and details the
+  member already has are kept, shown on the confirmation as "Kept as on";
+  the non-member is marked `converted` and names the member
+  (`customer.combined_into_member_id`, migration 0135), so its page reads
+  "Combined into AB0500" and it leaves the Members list. Audited as
+  `customer.combined`, `member.combined` and `account.transferred`.
+- **One record afterwards:** the non-member's transactions stay recorded
+  against it (a transaction's holder cannot change) and are listed as the
+  member's (`ledger/history.ts`), as are its documents
+  (`documents/directory.ts`). The account keeps the nominee it was opened
+  with: it shows as its own nominee card on the member's page, is editable
+  there, and is paid its own share on a death claim
+  (`ledger/nominee-payouts.ts`).

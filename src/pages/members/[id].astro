@@ -725,6 +725,15 @@ const documentCount = documentGroups.reduce(
     </div>
 
     {error && <div class={NOTICE_ERROR}>{error}</div>}
+    {customer?.combinedInto && (
+      <div class={NOTICE_WARN}>
+        Combined into{' '}
+        <a href={`/members/${customer.combinedInto.id}`} class="underline">
+          {customer.combinedInto.memberNo}
+        </a>
+        .
+      </div>
+    )}
     {(guardianGone || guardianChange) && (
       <div class={NOTICE_WARN}>
         {guardianChange
@@ -1200,6 +1209,16 @@ const documentCount = documentGroups.reduce(
             All transactions
           </a>
         )}
+        {member &&
+          canEditAllDetails &&
+          !['resigned', 'demised'].includes(member.status) && (
+            <a
+              href={`/members/${recordId}/combine`}
+              class="text-sm font-medium text-neutral-700 underline hover:text-neutral-900 dark:text-neutral-200 dark:hover:text-neutral-100"
+            >
+              Combine records
+            </a>
+          )}
         {canSeeAccounts && (
           <a
             href={`/members/${recordId}/statement`}
@@ -1213,9 +1232,11 @@ const documentCount = documentGroups.reduce(
         <p class="mt-1 text-sm text-red-700 dark:text-red-300">
           {member
             ? 'This member has no account. That should not be possible — the default account is opened at the same moment as the member. Please report it.'
-            : customer!.status === 'converted'
-              ? 'Moved to their new membership when it was approved.'
-              : 'No account has opened yet.'}
+            : customer!.combinedInto
+              ? `Combined into ${customer!.combinedInto.memberNo}.`
+              : customer!.status === 'converted'
+                ? 'Moved to their new membership when it was approved.'
+                : 'No account has opened yet.'}
         </p>
       ) : (
         <ul class="mt-4 space-y-3">

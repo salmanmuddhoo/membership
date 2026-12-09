@@ -239,7 +239,12 @@ export async function accountNomineeSplit(holder: {
   }>(
     `select a.account_no, ty.code, nullif(btrim(ty.number_prefix), '') as prefix,
             a.opened_by_application_id as application_id,
-            (app.application_kind = 'additional_account' and exists (
+            ((app.application_kind = 'additional_account'
+              or exists (
+                select 1 from customer c
+                 where c.application_id = app.id
+                   and c.combined_into_member_id = a.member_id))
+             and exists (
                select 1 from application_party p
                 where p.application_id = app.id
                   and p.subject = 'nominee' and p.ordinal = 1
