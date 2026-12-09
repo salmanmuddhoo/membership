@@ -1633,6 +1633,8 @@ export interface CustomerDetail {
   membershipTypeId: string;
   applicantValues: Record<string, string>;
   accounts: CustomerAccount[];
+  // The member this record was combined into (members/combine.ts).
+  combinedInto: { id: string; memberNo: string } | null;
 }
 
 // S-614 · A customer and their accounts — the counterpart to loadMember
@@ -1652,14 +1654,18 @@ export async function loadCustomer(id: string): Promise<CustomerDetail | null> {
     membership_type_code: string;
     membership_type_id: string;
     applicant_values: Record<string, string> | null;
+    combined_into_id: string | null;
+    combined_into_no: string | null;
   }>(
     `select c.id, c.status, ${NAME_SQL} as name, c.joined_at,
+            cm.id as combined_into_id, cm.member_no as combined_into_no,
             capp.reference as application_reference, c.application_id,
             mt.code as membership_type_code, mt.id as membership_type_id,
             p.values as applicant_values
        from customer c
        join membership_application capp on capp.id = c.application_id
        join membership_type mt on mt.id = capp.membership_type_id
+       left join member cm on cm.id = c.combined_into_member_id
        left join application_party p
          on p.application_id = c.application_id
         and p.subject = 'applicant' and p.ordinal = 1
@@ -1703,6 +1709,9 @@ export async function loadCustomer(id: string): Promise<CustomerDetail | null> {
     membershipTypeCode: row.membership_type_code,
     membershipTypeId: row.membership_type_id,
     applicantValues: row.applicant_values ?? {},
+    combinedInto: row.combined_into_id
+      ? { id: row.combined_into_id, memberNo: row.combined_into_no ?? '' }
+      : null,
     accounts: accounts.rows.map(a => ({
       id: a.id,
       accountNo: a.account_no,
@@ -1733,6 +1742,7 @@ export async function recordForCustomerApplication(
                  join member m on m.application_id = ma.id
                 where ma.source_customer_id = c.id
                 order by ma.created_at desc limit 1),
+              c.combined_into_member_id,
               c.id) as id
        from customer c
       where c.application_id = $1`,

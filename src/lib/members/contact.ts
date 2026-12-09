@@ -269,7 +269,11 @@ export async function accountOfNomineeApplication(
        join account_type ty on ty.id = a.account_type_id
        join membership_application app on app.id = a.opened_by_application_id
       where a.opened_by_application_id = $1::uuid
-        and app.application_kind = 'additional_account'
+        and (app.application_kind = 'additional_account'
+             or exists (
+               select 1 from customer c
+                where c.application_id = app.id
+                  and c.combined_into_member_id = a.member_id))
         and (case when $2 = 'member' then a.member_id else a.customer_id end)
             = $3::uuid
       limit 1`,

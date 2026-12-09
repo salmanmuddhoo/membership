@@ -1,0 +1,226 @@
+---
+// Combine a non-member record into this member (members/combine.ts): find
+// it, see what moves and what is filled in, confirm.
+import DashboardLayout from '@layouts/DashboardLayout.astro';
+import { loadMember } from '@lib/members/create';
+import {
+  CombineError,
+  combineCandidates,
+  combineNonMember,
+  combinePreview,
+} from '@lib/members/combine';
+import { mayEditAllDetails } from '@lib/members/contact';
+import {
+  PAGE,
+  CARD,
+  FORM_CARD,
+  CARD_LABEL,
+  FILTER,
+  LABEL,
+  INPUT,
+  BUTTON_DESTRUCTIVE,
+  SECONDARY_SM,
+  PANEL,
+  HINT,
+  MUTED,
+  NOTICE_ERROR,
+} from '@lib/ui';
+
+const principal = Astro.locals.principal!;
+if (!mayEditAllDetails(principal)) return Astro.redirect('/denied');
+
+const { id } = Astro.params;
+const member = id ? await loadMember(id) : null;
+if (!member) return new Response('Not found', { status: 404 });
+const memberPage = `/members/${member.id}`;
+
+let error: string | null = null;
+if (Astro.request.method === 'POST') {
+  const form = await Astro.request.formData();
+  const customerId = String(form.get('customerId') ?? '');
+  try {
+    await combineNonMember(member.id, customerId, principal);
+    return Astro.redirect(memberPage);
+  } catch (err) {
+    if (err instanceof CombineError) {
+      error = err.message;
+    } else {
+      console.error('[members/combine]', err);
+      error = 'Something went wrong. Please try again.';
+    }
+  }
+}
+
+const search = Astro.url.searchParams.get('q') ?? '';
+const chosen = Astro.url.searchParams.get('customer') ?? '';
+const candidates = chosen ? [] : await combineCandidates(member.id, search);
+let preview = null;
+if (chosen) {
+  try {
+    preview = await combinePreview(member.id, chosen);
+  } catch (err) {
+    if (!(err instanceof CombineError)) throw err;
+    error = err.message;
+  }
+}
+---
+
+<DashboardLayout
+  title={`Combine records · ${member.memberNo} · Al Barakah MCSL`}
+  heading="Combine records"
+>
+  <div class={PAGE.form}>
+    <a href={memberPage} class={`${HINT} inline-block underline`}>
+      ← {member.name} · {member.memberNo}
+    </a>
+
+    {error && <div class={NOTICE_ERROR}>{error}</div>}
+
+    {!preview && (
+      <section class={`${CARD} space-y-4`}>
+        <h2 class={CARD_LABEL}>Non-member record</h2>
+        <form method="get" class={FILTER}>
+          <label class={`${LABEL} min-w-0 flex-1`}>
+            Name, NIC or account number
+            <input type="search" name="q" value={search} class={INPUT} />
+          </label>
+          <button type="submit" class={SECONDARY_SM}>
+            Search
+          </button>
+        </form>
+        {candidates.length === 0 ? (
+          <p class={HINT}>
+            {search
+              ? 'No non-member with the same name matches.'
+              : 'No non-member with the same name and NIC.'}
+          </p>
+        ) : (
+          <ul class="space-y-2">
+            {candidates.map(c => (
+              <li
+                class={`${PANEL} flex flex-wrap items-center justify-between gap-3`}
+              >
+                <div class="min-w-0">
+                  <p class="font-medium text-neutral-800 dark:text-neutral-100">
+                    {c.name || '(unnamed)'}
+                    {c.code && ` · ${c.code}`}
+                  </p>
+                  <p class={HINT}>
+                    {[c.nic && `NIC ${c.nic}`, ...c.accounts]
+                      .filter(Boolean)
+                      .join(' · ') || 'No open account'}
+                  </p>
+                </div>
+                <a href={`?customer=${c.id}`} class={SECONDARY_SM}>
+                  Choose
+                </a>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+    )}
+
+    {preview && (
+      <form method="post" class={FORM_CARD} data-combine-form>
+        <input type="hidden" name="customerId" value={preview.candidate.id} />
+        <h2 class={CARD_LABEL}>
+          {preview.candidate.name}
+          {preview.candidate.code && ` · ${preview.candidate.code}`} into{' '}
+          {member.memberNo}
+        </h2>
+
+        <div>
+          <h3 class={MUTED}>Accounts moving to {member.memberNo}</h3>
+          {preview.accounts.length === 0 ? (
+            <p class={HINT}>None.</p>
+          ) : (
+            <ul class="mt-1 list-disc pl-5 text-sm text-neutral-800 dark:text-neutral-100">
+              {preview.accounts.map(a => (
+                <li>
+                  {a.label}
+                  {a.status !== 'active' && ` · ${a.status}`}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+
+        {preview.fill.length > 0 && (
+          <div>
+            <h3 class={MUTED}>Filled in on {member.memberNo}</h3>
+            <dl class="mt-1 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
+              {preview.fill.map(f => (
+                <>
+                  <dt class="text-neutral-500 dark:text-neutral-400">
+                    {f.label}
+                  </dt>
+                  <dd class="text-neutral-800 dark:text-neutral-100">
+                    {f.value}
+                  </dd>
+                </>
+              ))}
+            </dl>
+          </div>
+        )}
+
+        {preview.differences.length > 0 && (
+          <div>
+            <h3 class={MUTED}>Kept as on {member.memberNo}</h3>
+            <dl class="mt-1 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
+              {preview.differences.map(d => (
+                <>
+                  <dt class="text-neutral-500 dark:text-neutral-400">
+                    {d.label}
+                  </dt>
+                  <dd class="text-neutral-800 dark:text-neutral-100">
+                    {d.member}
+                    <span class="text-neutral-500 dark:text-neutral-400">
+                      {' '}
+                      · not {d.nonMember}
+                    </span>
+                  </dd>
+                </>
+              ))}
+            </dl>
+          </div>
+        )}
+
+        {preview.problems.length > 0 && (
+          <ul class={`${NOTICE_ERROR} list-disc space-y-1 pl-8`}>
+            {preview.problems.map(p => (
+              <li>{p}</li>
+            ))}
+          </ul>
+        )}
+
+        <div class="flex flex-wrap items-center gap-3">
+          <button
+            type="submit"
+            class={BUTTON_DESTRUCTIVE}
+            disabled={preview.problems.length > 0}
+          >
+            Combine into {member.memberNo}
+          </button>
+          <a href="?" class={`${HINT} underline`}>
+            Choose another
+          </a>
+        </div>
+      </form>
+    )}
+  </div>
+</DashboardLayout>
+
+<script>
+  // A destructive action warns once.
+  const form = document.querySelector<HTMLFormElement>('[data-combine-form]');
+  form?.addEventListener('submit', event => {
+    if (
+      !confirm(
+        'Combine these records? The non-member record closes and cannot be restored.'
+      )
+    ) {
+      event.preventDefault();
+    }
+  });
+</script>
