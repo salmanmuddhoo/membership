@@ -45,6 +45,14 @@ const HOLDER_APPLICATIONS_SQL = `
         or a.existing_member_id = m.id
      where m.id = any($1::uuid[])
     union all
+    -- A non-member record combined into the member (members/combine.ts).
+    select c.combined_into_member_id, a.id, c.application_id
+      from customer c
+      join membership_application a
+        on a.id = c.application_id
+        or a.existing_customer_id = c.id
+     where c.combined_into_member_id = any($1::uuid[])
+    union all
     select c.id, a.id, c.application_id
       from customer c
       join membership_application a
@@ -80,7 +88,12 @@ const HOLDER_OWN_SQL = `
       or a.rejoins_member_id = m.id
       or a.existing_member_id = m.id
     join document d on d.customer_id = a.source_customer_id
-   where m.id = any($1::uuid[])`;
+   where m.id = any($1::uuid[])
+  union
+  select c.combined_into_member_id, d.id
+    from customer c
+    join document d on d.customer_id = c.id
+   where c.combined_into_member_id = any($1::uuid[])`;
 
 // A document counts once it has a committed version on file.
 const FILED_SQL = `
@@ -103,10 +116,13 @@ export async function documentCountsForHolders(
        union
        select holder_id, document_id from (${HOLDER_OWN_SQL}) own
        union
-       select coalesce(t.member_id, t.customer_id), d.id
+       select coalesce(t.member_id, c.combined_into_member_id, t.customer_id),
+              d.id
          from document d
          join transaction t on t.id = d.transaction_id
+         left join customer c on c.id = t.customer_id
         where t.member_id = any($1::uuid[]) or t.customer_id = any($1::uuid[])
+           or c.combined_into_member_id = any($1::uuid[])
      )
      select o.holder_id, count(distinct o.document_id)::int as n
        from owned o
@@ -147,7 +163,9 @@ export async function documentsForHolder(
        select d.id, t.reference, 'transaction'
          from document d
          join transaction t on t.id = d.transaction_id
+         left join customer c on c.id = t.customer_id
         where t.member_id = $2::uuid or t.customer_id = $2::uuid
+           or c.combined_into_member_id = $2::uuid
      )
      select d.id as document_id, ty.name as document_name, v.file_name,
             v.committed_at, u.display_name as filed_by_name, d.state,

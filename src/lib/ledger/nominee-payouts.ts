@@ -61,12 +61,17 @@ export async function nomineePayouts(
     type_name: string;
     balance: string;
     opened_by_application_id: string | null;
-    opened_by_kind: string | null;
+    own_nominee_possible: boolean | null;
   }>(
     `select a.id, coalesce(a.account_no, m.member_no, '') as account_no,
             ty.name as type_name, coalesce(b.balance, 0)::text as balance,
             a.opened_by_application_id,
-            app.application_kind as opened_by_kind
+            (app.application_kind = 'additional_account'
+             or exists (
+               select 1 from customer c
+                where c.application_id = app.id
+                  and c.combined_into_member_id = a.member_id)
+            ) as own_nominee_possible
        from account a
        join account_type ty on ty.id = a.account_type_id
        left join member m on m.id = a.member_id
@@ -97,10 +102,12 @@ export async function nomineePayouts(
   first.takafulBenefit = fromCents(toCents(takafulBenefit));
 
   for (const a of accounts.rows) {
-    const own =
-      a.opened_by_kind === 'additional_account'
-        ? await nomineeOnApplication(a.opened_by_application_id)
-        : null;
+    // Its own nominee: named on the further-account application that
+    // opened it, or on the non-member record it came from when that was
+    // combined into this member (members/combine.ts).
+    const own = a.own_nominee_possible
+      ? await nomineeOnApplication(a.opened_by_application_id)
+      : null;
     const payout = add(own ?? foundingNominee);
     payout.accounts.push({
       id: a.id,

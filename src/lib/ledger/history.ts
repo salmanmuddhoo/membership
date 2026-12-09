@@ -50,7 +50,13 @@ export async function listTransactions(
     return `$${params.length}`;
   };
 
-  if (filter.memberId) where.push(`t.member_id = ${add(filter.memberId)}`);
+  if (filter.memberId) {
+    // A non-member record combined into this member (members/combine.ts):
+    // its transactions stay recorded against it and are the member's.
+    const member = add(filter.memberId);
+    where.push(`(t.member_id = ${member} or t.customer_id in (
+        select c.id from customer c where c.combined_into_member_id = ${member}))`);
+  }
   if (filter.customerId)
     where.push(`t.customer_id = ${add(filter.customerId)}`);
   if (filter.accountId) where.push(`t.account_id = ${add(filter.accountId)}`);
