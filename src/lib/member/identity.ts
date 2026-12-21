@@ -15,7 +15,9 @@
 // A new applicant has no AB Number and gets an applicant session from a
 // verified mobile alone (startSignUp). That session never resolves to a
 // member record, whoever the number belongs to — which is what lets sign-up
-// answer everyone the same way without revealing who is a member.
+// answer everyone the same way without revealing who is a member. The one
+// way it becomes a member's is the approval of its own application: the
+// next refresh links it to the member that approval made (refreshSession).
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { jwtVerify, SignJWT } from 'jose';
 import { recordAudit, recordAuditQuietly } from '../access/audit';
@@ -935,6 +937,62 @@ export async function refreshSession(
     const found = live.rows[0];
     if (!found) return null;
 
+    // An applicant whose own application has since been approved: the
+    // session becomes the member's, and the phone opens on their accounts
+    // with no second sign-in (docs/member-app.md, "When the application is
+    // approved"). The member is the one made from an application this
+    // session owns, by the rule that lists its applications — never one
+    // found by number — and only a session that existed before the
+    // decision: a number that changes hands later earns nothing, and
+    // someone who signs up again after approval links with NIC and AB
+    // Number like any member. Done here rather than at approval, so it also
+    // reaches an applicant approved before this existed.
+    if (!found.member_id && !found.customer_id) {
+      const made = await client.query<{
+        member_id: string;
+        application_id: string;
+      }>(
+        `select m.id as member_id, a.id as application_id
+           from member_session s
+           join membership_application a
+             on a.application_kind = 'membership'
+            and a.status = 'approved'
+            and a.decided_at > s.linked_at
+            and (a.applicant_mobile = s.mobile or a.applicant_email = s.email)
+           join member m on m.application_id = a.id
+          where s.id = $1
+            and ${mayUseAppSql('m')}
+          order by a.decided_at desc
+          limit 1`,
+        [found.id]
+      );
+      const link = made.rows[0];
+      if (link) {
+        await client.query(
+          `update member_session set member_id = $2 where id = $1`,
+          [found.id, link.member_id]
+        );
+        await recordAudit(
+          {
+            actorDescription: ACTOR,
+            action: 'member.session.linked',
+            entityType: 'member_session',
+            entityId: found.id,
+            newValue: {
+              by: 'approval',
+              applicationId: link.application_id,
+              memberId: link.member_id,
+            },
+            requestId: origin.correlationId,
+            ipAddress: origin.ip,
+          },
+          client
+        );
+        found.member_id = link.member_id;
+        found.member_may_use = true;
+      }
+    }
+
     // A member who has since left is signed out at the next refresh, not
     // whenever a 90-day token happens to lapse — and their phone hears
     // nothing more.
@@ -959,7 +1017,6 @@ export async function refreshSession(
   });
   if (!row) throw new ApiError('unauthenticated', 'Sign in again.');
 
-  void origin;
   return sessionResponse(row, next.token, config);
 }
 
