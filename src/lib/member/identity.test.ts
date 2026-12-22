@@ -557,6 +557,94 @@ describe('asking for too many codes', () => {
   });
 });
 
+// Phones on mobile data share a carrier's few addresses. What one address
+// may do must not be what one person may do.
+describe('many members behind one address', () => {
+  const mast = { ip: '102.115.9.9', correlationId: 'mast' };
+  const signUp = (mobile: string) =>
+    identity.startSignUp({ mobile }, mast, { delivery });
+  const guess = (n: number) =>
+    identity.linkMember(
+      { nic: `G${String(100000000000 + n)}`, abNumber: `AB${70000 + n}` },
+      mast,
+      { delivery }
+    );
+
+  beforeAll(async () => {
+    delete process.env.RATE_LIMIT_DISABLED;
+    await run(ownerUrl, 'truncate rate_limit_window');
+  });
+  afterAll(() => {
+    process.env.RATE_LIMIT_DISABLED = 'true';
+    delete process.env.MEMBER_ADDRESS_LIMIT_PER_HOUR;
+  });
+
+  it('sends every one of them a code, well past the old twenty an hour', async () => {
+    const before = sent.length;
+    await Promise.all(
+      Array.from({ length: 60 }, (_, i) => signUp(`5810 ${String(1000 + i)}`))
+    );
+    expect(sent.length - before).toBe(60);
+  });
+
+  it('still stops an address that keeps naming nobody, and counts only that', async () => {
+    process.env.MEMBER_ADDRESS_LIMIT_PER_HOUR = '3';
+    const right = async () => {
+      await clearCooldowns();
+      return identity.linkMember(
+        { nic: MEMBER.nic, abNumber: MEMBER.abNumber },
+        mast,
+        { delivery }
+      );
+    };
+    try {
+      // Four pairs that name someone cost the address nothing…
+      for (let i = 0; i < 4; i++) {
+        await expect(right()).resolves.toMatchObject({
+          purpose: 'link_member',
+        });
+      }
+      // …three that name nobody are its allowance, and there it ends.
+      for (let n = 0; n < 3; n++) {
+        await expect(guess(n)).rejects.toMatchObject({ code: 'not_found' });
+      }
+      await expect(guess(4)).rejects.toMatchObject({ code: 'rate_limited' });
+    } finally {
+      delete process.env.MEMBER_ADDRESS_LIMIT_PER_HOUR;
+    }
+  });
+
+  it('keeps the low ceiling for codes to numbers abroad', async () => {
+    for (let i = 0; i < 20; i++) await signUp(`+3361234${5000 + i}`);
+    await expect(signUp('+33612346000')).rejects.toMatchObject({
+      code: 'rate_limited',
+    });
+    await expect(signUp('5810 2000')).resolves.toMatchObject({
+      purpose: 'sign_up',
+    });
+  });
+
+  it('holds one member to five an hour from anywhere, as before', async () => {
+    await run(ownerUrl, 'truncate rate_limit_window');
+    for (let i = 0; i < 5; i++) {
+      await clearCooldowns();
+      await identity.linkMember(
+        { nic: MEMBER.nic, abNumber: MEMBER.abNumber },
+        { ip: `10.0.0.${i}`, correlationId: 'x' },
+        { delivery }
+      );
+    }
+    await clearCooldowns();
+    await expect(
+      identity.linkMember(
+        { nic: MEMBER.nic, abNumber: MEMBER.abNumber },
+        { ip: '10.0.0.99', correlationId: 'x' },
+        { delivery }
+      )
+    ).rejects.toMatchObject({ code: 'rate_limited' });
+  });
+});
+
 describe('where the code goes: the phone or email', () => {
   it('sends a link by email to the address on record, and only there', async () => {
     await clearCooldowns();
@@ -718,6 +806,184 @@ describe('authentication: the session', () => {
     ).toBeNull();
     expect(await identity.resolveMemberSession(null)).toBeNull();
     expect(await identity.resolveMemberSession('Basic abc')).toBeNull();
+  });
+});
+
+// An application the way the app leaves one once approved: started by a
+// verified mobile or email (member/applications.ts), decided, and the member
+// it made pointing back at it (members/create.ts).
+async function approvedApplicationFor(
+  owner: { mobile?: string; email?: string },
+  memberNo: string,
+  name: { name: string; surname: string }
+) {
+  const officer = await run(
+    appUrl,
+    `select id from app_user where entra_subject = 'test-officer'`
+  );
+  const type = await run(
+    appUrl,
+    `select id from membership_type where code = 'individual'`
+  );
+  const application = await run(
+    appUrl,
+    `insert into membership_application
+       (membership_type_id, captured_by, status, applicant_mobile,
+        applicant_email, decided_at)
+     values ($1, $2, 'approved', $3, $4, now()) returning id`,
+    [
+      type.rows[0].id,
+      officer.rows[0].id,
+      owner.mobile ?? null,
+      owner.email ?? null,
+    ]
+  );
+  const applicationId: string = application.rows[0].id;
+  await run(
+    appUrl,
+    `insert into application_party (application_id, subject, ordinal, values)
+     values ($1, 'applicant', 1, $2::jsonb)`,
+    [applicationId, JSON.stringify(name)]
+  );
+  const member = await run(
+    appUrl,
+    `insert into member (member_no, application_id, membership_type_id)
+     values ($1, $2, $3) returning id`,
+    [memberNo, applicationId, type.rows[0].id]
+  );
+  return { applicationId, memberId: member.rows[0].id as string };
+}
+
+async function signUpByPhone(mobile: string) {
+  const challenge = await identity.startSignUp({ mobile }, origin, {
+    delivery,
+  });
+  return identity.verifyOtp(
+    { challengeId: challenge.challengeId, code: sent.at(-1)!.code },
+    origin
+  );
+}
+
+describe('an approved applicant: the session becomes the member', () => {
+  it('links at the next refresh to the member their own application made, and says so in the trail', async () => {
+    const applicant = await signUpByPhone('5999 1001');
+    const { applicationId, memberId: madeId } = await approvedApplicationFor(
+      { mobile: '+23059991001' },
+      'AB0201',
+      { name: 'Muhammud Salman', surname: 'Muddhoo' }
+    );
+    const before = await identity.resolveMemberSession(
+      `Bearer ${applicant.accessToken}`
+    );
+    expect(before).toMatchObject({ kind: 'applicant', memberId: null });
+
+    const renewed = await identity.refreshSession(
+      applicant.refreshToken,
+      origin
+    );
+    expect(renewed.identity).toMatchObject({
+      kind: 'member',
+      memberNo: 'AB0201',
+      displayName: 'Muhammud Salman Muddhoo',
+      mobile: '+23059991001',
+    });
+    expect(
+      await identity.resolveMemberSession(`Bearer ${renewed.accessToken}`)
+    ).toMatchObject({ kind: 'member', memberId: madeId });
+
+    const trail = await run(
+      ownerUrl,
+      `select new_value from audit_event
+        where action = 'member.session.linked' and entity_id = $1`,
+      [before!.sessionId]
+    );
+    expect(trail.rows).toHaveLength(1);
+    expect(trail.rows[0].new_value).toMatchObject({
+      by: 'approval',
+      applicationId,
+      memberId: madeId,
+    });
+
+    // Linked once: the next refresh is an ordinary one.
+    const again = await identity.refreshSession(renewed.refreshToken, origin);
+    expect(again.identity.memberNo).toBe('AB0201');
+    const trailAfter = await run(
+      ownerUrl,
+      `select count(*)::int as n from audit_event
+        where action = 'member.session.linked' and entity_id = $1`,
+      [before!.sessionId]
+    );
+    expect(trailAfter.rows[0].n).toBe(1);
+  });
+
+  it('links an applicant who signed up by email the same way', async () => {
+    const challenge = await identity.startSignUp(
+      { channel: 'email', email: 'approved.applicant@example.mu' },
+      origin,
+      { delivery, emailDelivery }
+    );
+    const applicant = await identity.verifyOtp(
+      { challengeId: challenge.challengeId, code: emailed.at(-1)!.code },
+      origin
+    );
+    await approvedApplicationFor(
+      { email: 'approved.applicant@example.mu' },
+      'AB0202',
+      { name: 'Aisha', surname: 'Joomun' }
+    );
+    const renewed = await identity.refreshSession(
+      applicant.refreshToken,
+      origin
+    );
+    expect(renewed.identity).toMatchObject({
+      kind: 'member',
+      memberNo: 'AB0202',
+      email: 'approved.applicant@example.mu',
+    });
+  });
+
+  it('leaves a session made after the approval an applicant: that person links with NIC and AB Number', async () => {
+    await approvedApplicationFor({ mobile: '+23059991003' }, 'AB0203', {
+      name: 'Yusuf',
+      surname: 'Ramjan',
+    });
+    const later = await signUpByPhone('5999 1003');
+    const renewed = await identity.refreshSession(later.refreshToken, origin);
+    expect(renewed.identity).toMatchObject({
+      kind: 'applicant',
+      memberNo: null,
+    });
+  });
+
+  it("never links to someone else's approved application", async () => {
+    const applicant = await signUpByPhone('5999 1004');
+    await approvedApplicationFor({ mobile: '+23059991099' }, 'AB0204', {
+      name: 'Other',
+      surname: 'Person',
+    });
+    const renewed = await identity.refreshSession(
+      applicant.refreshToken,
+      origin
+    );
+    expect(renewed.identity.kind).toBe('applicant');
+  });
+
+  it('does not link to a member no longer entitled to the app', async () => {
+    const applicant = await signUpByPhone('5999 1005');
+    const { memberId: madeId } = await approvedApplicationFor(
+      { mobile: '+23059991005' },
+      'AB0205',
+      { name: 'Left', surname: 'Already' }
+    );
+    // Resigned with no open account: the same rule as linking by NIC.
+    await run(ownerUrl, `update member set status = 'resigned' where id = $1`, [
+      madeId,
+    ]);
+    const renewed = await identity.refreshSession(
+      applicant.refreshToken,
+      origin
+    );
+    expect(renewed.identity.kind).toBe('applicant');
   });
 });
 

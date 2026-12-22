@@ -15,14 +15,25 @@
 // A new applicant has no AB Number and gets an applicant session from a
 // verified mobile alone (startSignUp). That session never resolves to a
 // member record, whoever the number belongs to — which is what lets sign-up
-// answer everyone the same way without revealing who is a member.
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+// answer everyone the same way without revealing who is a member. The one
+// way it becomes a member's is the approval of its own application: the
+// next refresh links it to the member that approval made (refreshSession).
+import {
+  createHash,
+  randomBytes,
+  randomUUID,
+  timingSafeEqual,
+} from 'node:crypto';
 import { jwtVerify, SignJWT } from 'jose';
 import { recordAudit, recordAuditQuietly } from '../access/audit';
 import { ApiError } from '../api/envelope';
-import { checkRateLimit } from '../api/rate-limit';
+import { checkRateLimit, peekRateLimit } from '../api/rate-limit';
 import { PhoneFormatError, toInternational } from '../applications/phone';
-import { getMemberConfig, type MemberConfig } from '../config';
+import {
+  getMemberAddressLimits,
+  getMemberConfig,
+  type MemberConfig,
+} from '../config';
 import { query, withTransaction } from '../db/pool';
 import {
   CODE_TTL_SECONDS,
@@ -143,9 +154,23 @@ function sha256(value: string): string {
 // pair matched: the endpoint an attacker with a stolen card would hit is
 // this one, and a miss must cost the same as a hit.
 const LINK_LIMIT = { max: 5, windowSeconds: 60 * 60 };
-const LINK_IP_LIMIT = { max: 20, windowSeconds: 60 * 60 };
 const SIGN_UP_LIMIT = { max: 3, windowSeconds: 10 * 60 };
-const SIGN_UP_IP_LIMIT = { max: 20, windowSeconds: 60 * 60 };
+// A sign-up sends a message, which costs, to a number the caller typed. From
+// a number abroad that is rare from one address and worth a fraudster's
+// while, so it keeps the low ceiling the shared-address one replaced.
+const SIGN_UP_ABROAD_LIMIT = { max: 20, windowSeconds: 60 * 60 };
+const HOME_PREFIX = '+230';
+
+// What one address may do in an hour. An address is not a person: a mobile
+// carrier puts thousands of phones behind a few, and at twenty codes an hour
+// the twenty-first member on the same mast was turned away. So a link counts
+// against the address only when it names nobody, which is what guessing looks
+// like; and each guess is also held to five an hour per NIC and per AB
+// Number, which is the limit that protects a member.
+const addressLimit = () => ({
+  max: getMemberAddressLimits().perHour,
+  windowSeconds: 60 * 60,
+});
 
 // How long to wait, as a person reads it: seconds under a minute, whole
 // minutes (rounded up) from there, so "wait 9 minutes" is never too short.
@@ -156,19 +181,21 @@ export function waitPhrase(seconds: number): string {
   return `${m} minute${m === 1 ? '' : 's'}`;
 }
 
+function tooManyCodes(retryAfterSeconds: number): ApiError {
+  return new ApiError(
+    'rate_limited',
+    'Too many codes have been requested. Please wait ' +
+      `${waitPhrase(retryAfterSeconds)} before requesting a new one.`
+  );
+}
+
 async function enforce(
   subject: string,
   correlationId: string,
   limit: { max: number; windowSeconds: number }
 ): Promise<void> {
   const result = await checkRateLimit(subject, correlationId, limit);
-  if (!result.allowed) {
-    throw new ApiError(
-      'rate_limited',
-      'Too many codes have been requested. Please wait ' +
-        `${waitPhrase(result.retryAfterSeconds)} before requesting a new one.`
-    );
-  }
+  if (!result.allowed) throw tooManyCodes(result.retryAfterSeconds);
 }
 
 // A second code for the same key within this window is refused, whoever
@@ -217,28 +244,25 @@ async function issueChallenge(
 ): Promise<OtpChallenge> {
   const miss = input.purpose === 'link_member_miss';
   const code = miss ? randomBytes(8).toString('hex') : generateCode(config);
-  const inserted = await query<{ id: string }>(
+  // The row's id is made here because the hash is salted with it.
+  const challengeId = randomUUID();
+  await query(
     `insert into member_login_challenge
-       (purpose, request_key, channel, mobile, email, member_id, code_hash,
+       (id, purpose, request_key, channel, mobile, email, member_id, code_hash,
         expires_at)
-     values ($1, $2, $3, $4, $5, $6, 'pending',
-             now() + make_interval(secs => $7))
-     returning id`,
+     values ($1, $2, $3, $4, $5, $6, $7, $8,
+             now() + make_interval(secs => $9))`,
     [
+      challengeId,
       input.purpose,
       input.requestKey,
       input.channel,
       input.mobile,
       input.email,
       input.memberId,
+      hashCode(challengeId, code),
       CODE_TTL_SECONDS,
     ]
-  );
-  const challengeId = inserted.rows[0].id;
-  // The hash salts on the row's own id, which did not exist until the insert.
-  await query(
-    `update member_login_challenge set code_hash = $2 where id = $1`,
-    [challengeId, hashCode(challengeId, code)]
   );
 
   // Sent after the row exists, so a code that arrives always has a
@@ -311,8 +335,8 @@ type DeliveryOptions = {
  * on OFFICE_PHONE). This replaces the earlier decoy challenge, which
  * answered a miss exactly as a hit so the response never said whether a
  * pair existed. The refusal does say that, so the controls against
- * guessing pairs are the rate limits, which stay as they were: per NIC,
- * per AB Number and per address before the lookup (a miss counts), and
+ * guessing pairs are the rate limits: per NIC and per AB Number before the
+ * lookup (a miss counts), per address on the misses alone, and
  * one code per AB Number per cooldown window. "No such NIC", "no such AB
  * Number", "not together" and "not entitled" still get one message; only
  * "no mobile on record" is worded apart, since the member is real and the
@@ -371,12 +395,10 @@ export async function linkMember(
     LINK_LIMIT
   );
   await enforce(`member-link:ab:${abNumber}`, origin.correlationId, LINK_LIMIT);
-  if (origin.ip) {
-    await enforce(
-      `member-link:ip:${origin.ip}`,
-      origin.correlationId,
-      LINK_IP_LIMIT
-    );
+  const misses = origin.ip ? `member-link-miss:ip:${origin.ip}` : null;
+  if (misses) {
+    const address = await peekRateLimit(misses, addressLimit());
+    if (!address.allowed) throw tooManyCodes(address.retryAfterSeconds);
   }
   // One code per AB Number per window. A miss sets none: it is refused
   // before any code, and the rate limits above have counted it.
@@ -415,6 +437,9 @@ export async function linkMember(
       : channel === 'email'
         ? 'no_email_on_record'
         : 'no_mobile_on_record';
+    if (misses && !member) {
+      await checkRateLimit(misses, origin.correlationId, addressLimit());
+    }
     // Recorded in full here — the NIC hashed, the AB Number as typed — and
     // nowhere the caller can see.
     await recordAuditQuietly({
@@ -519,10 +544,11 @@ export async function startSignUp(
     SIGN_UP_LIMIT
   );
   if (origin.ip) {
+    const abroad = mobile !== null && !mobile.startsWith(HOME_PREFIX);
     await enforce(
-      `member-signup:ip:${origin.ip}`,
+      `member-signup${abroad ? '-abroad' : ''}:ip:${origin.ip}`,
       origin.correlationId,
-      SIGN_UP_IP_LIMIT
+      abroad ? SIGN_UP_ABROAD_LIMIT : addressLimit()
     );
   }
   await assertCooldown(`signup:${destination}`);
@@ -935,6 +961,62 @@ export async function refreshSession(
     const found = live.rows[0];
     if (!found) return null;
 
+    // An applicant whose own application has since been approved: the
+    // session becomes the member's, and the phone opens on their accounts
+    // with no second sign-in (docs/member-app.md, "When the application is
+    // approved"). The member is the one made from an application this
+    // session owns, by the rule that lists its applications — never one
+    // found by number — and only a session that existed before the
+    // decision: a number that changes hands later earns nothing, and
+    // someone who signs up again after approval links with NIC and AB
+    // Number like any member. Done here rather than at approval, so it also
+    // reaches an applicant approved before this existed.
+    if (!found.member_id && !found.customer_id) {
+      const made = await client.query<{
+        member_id: string;
+        application_id: string;
+      }>(
+        `select m.id as member_id, a.id as application_id
+           from member_session s
+           join membership_application a
+             on a.application_kind = 'membership'
+            and a.status = 'approved'
+            and a.decided_at > s.linked_at
+            and (a.applicant_mobile = s.mobile or a.applicant_email = s.email)
+           join member m on m.application_id = a.id
+          where s.id = $1
+            and ${mayUseAppSql('m')}
+          order by a.decided_at desc
+          limit 1`,
+        [found.id]
+      );
+      const link = made.rows[0];
+      if (link) {
+        await client.query(
+          `update member_session set member_id = $2 where id = $1`,
+          [found.id, link.member_id]
+        );
+        await recordAudit(
+          {
+            actorDescription: ACTOR,
+            action: 'member.session.linked',
+            entityType: 'member_session',
+            entityId: found.id,
+            newValue: {
+              by: 'approval',
+              applicationId: link.application_id,
+              memberId: link.member_id,
+            },
+            requestId: origin.correlationId,
+            ipAddress: origin.ip,
+          },
+          client
+        );
+        found.member_id = link.member_id;
+        found.member_may_use = true;
+      }
+    }
+
     // A member who has since left is signed out at the next refresh, not
     // whenever a 90-day token happens to lapse — and their phone hears
     // nothing more.
@@ -959,7 +1041,6 @@ export async function refreshSession(
   });
   if (!row) throw new ApiError('unauthenticated', 'Sign in again.');
 
-  void origin;
   return sessionResponse(row, next.token, config);
 }
 

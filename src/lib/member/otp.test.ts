@@ -160,9 +160,59 @@ describe('sending a code by WhatsApp', () => {
     );
     const { codeDelivery, CodeDeliveryError } = await load();
 
+    vi.useFakeTimers();
+    try {
+      const send = expect(
+        codeDelivery().send('+23057891234', 'unused', '482913')
+      ).rejects.toBeInstanceOf(CodeDeliveryError);
+      await vi.runAllTimersAsync();
+      await send;
+    } finally {
+      vi.useRealTimers();
+    }
+    // Several times, not once: most outages are over in a moment.
+    expect(vi.mocked(fetch).mock.calls.length).toBeGreaterThan(3);
+  });
+
+  it.each([
+    ['too many messages at once', 429, 130429],
+    ['too many to one person', 400, 131056],
+    ['trouble at Meta', 500, 131000],
+  ])('sends the same code again after %s', async (_why, status, code) => {
+    vi.spyOn(console, 'info').mockImplementation(() => {});
+    let asked = 0;
+    const fetchMock = vi.fn<
+      (url: string, init?: RequestInit) => Promise<Response>
+    >(async () =>
+      ++asked === 1
+        ? new Response(JSON.stringify({ error: { code } }), { status })
+        : new Response('{}', { status: 200 })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const { codeDelivery } = await load();
+    vi.useFakeTimers();
+    try {
+      const sent = codeDelivery().send('+23057891234', 'unused', '482913');
+      await vi.runAllTimersAsync();
+      await expect(sent).resolves.toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1][1]!.body).toBe(
+      fetchMock.mock.calls[0][1]!.body
+    );
+  });
+
+  it('does not try again what Meta will never take', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const fetchMock = fetchReturning(400, '{"error":{"code":132001}}');
+    vi.stubGlobal('fetch', fetchMock);
+    const { codeDelivery } = await load();
     await expect(
       codeDelivery().send('+23057891234', 'unused', '482913')
-    ).rejects.toBeInstanceOf(CodeDeliveryError);
+    ).rejects.toThrow('The code could not be sent.');
+    expect(fetchMock).toHaveBeenCalledOnce();
   });
 });
 

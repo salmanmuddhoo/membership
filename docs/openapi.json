@@ -5281,7 +5281,7 @@
     "/api/v1/member/auth/link-member": {
       "post": {
         "summary": "Identify an existing member by NIC + AB Number and send a code to their mobile or email on record",
-        "description": "Exact pair, members entitled to the app only. The code goes to the mobile (by WhatsApp or SMS, as the site sends them) or the email on the record, never to one the person types. A pair that names nobody, or a member with nothing on record for the channel chosen, is refused with 404 and a message telling the person to choose the other channel or contact the Al Barakah office. Rate-limited per NIC, per AB Number and per address, hit or miss, and one code per AB Number per cooldown window.",
+        "description": "Exact pair, members entitled to the app only. The code goes to the mobile (by WhatsApp or SMS, as the site sends them) or the email on the record, never to one the person types. A pair that names nobody, or a member with nothing on record for the channel chosen, is refused with 404 and a message telling the person to choose the other channel or contact the Al Barakah office. Rate-limited per NIC and per AB Number, hit or miss, and per internet address on the misses; one code per AB Number per cooldown window. When many ask at once the answer waits for the code to be sent, up to 40 seconds.",
         "tags": [
           "Member app"
         ],

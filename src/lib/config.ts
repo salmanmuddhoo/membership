@@ -297,6 +297,10 @@ export interface MemberConfig {
   // A code every challenge accepts, for exercising the app against the test
   // environment without an SMS gateway. Refused outside non-production.
   otpFixedCode?: string;
+  // How many codes a second this process hands the provider. WhatsApp takes
+  // 80 from one number; the default leaves room for notifications, which go
+  // from the same one. Divide it by the number of instances, if several.
+  otpPerSecond: number;
 }
 
 export class MemberConfigError extends Error {
@@ -304,6 +308,22 @@ export class MemberConfigError extends Error {
     super(message);
     this.name = 'MemberConfigError';
   }
+}
+
+// How much one internet address may ask for on the member app's public
+// endpoints. Generous, because an address is not a person: phones on mobile
+// data share a carrier's few addresses, thousands to one, so on a busy day a
+// ceiling meant for one caller turns away everyone behind it. What protects
+// a member is counted against that member (member/identity.ts). Changed by
+// setting, not by release, for the day one of them proves wrong.
+export function getMemberAddressLimits(): {
+  perMinute: number;
+  perHour: number;
+} {
+  return {
+    perMinute: readIntEnv('MEMBER_ADDRESS_LIMIT_PER_MINUTE', 3000),
+    perHour: readIntEnv('MEMBER_ADDRESS_LIMIT_PER_HOUR', 1000),
+  };
 }
 
 export function getMemberConfig(): MemberConfig {
@@ -360,6 +380,7 @@ export function getMemberConfig(): MemberConfig {
     otpWebhookToken: readEnv('MEMBER_OTP_WEBHOOK_TOKEN'),
     otpWhatsapp,
     otpFixedCode,
+    otpPerSecond: readIntEnv('MEMBER_OTP_PER_SECOND', 70),
   };
 }
 
