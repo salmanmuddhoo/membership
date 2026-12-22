@@ -27,7 +27,7 @@
     "e2e:login": "tsx scripts/e2e-login.ts"
   },
   "dependencies": {
-    "@astrojs/check": "^0.9.10",
+    "@astrojs/check": "^0.9.12",
     "@astrojs/node": "^11.1.6",
     "@astrojs/vercel": "^11.0.11",
     "@tailwindcss/forms": "^0.5.11",
