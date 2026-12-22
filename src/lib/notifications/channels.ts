@@ -23,10 +23,21 @@ import { pushChannel } from './push';
 import type { NotificationChannel } from './templates';
 
 export class NotificationSendError extends Error {
-  constructor(message: string) {
+  constructor(
+    message: string,
+    // The provider's own answer, when it gave one, for a caller that can
+    // tell "later" from "no" (member/otp.ts).
+    readonly status?: number,
+    readonly retryAfterMs?: number
+  ) {
     super(message);
     this.name = 'NotificationSendError';
   }
+}
+
+function retryAfterMs(response: Response): number | undefined {
+  const seconds = Number(response.headers.get('retry-after'));
+  return Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : undefined;
 }
 
 /**
@@ -113,7 +124,9 @@ async function sendThroughGraph(
     // does not exist look identical without it. No member data is in it.
     const detail = await response.text().catch(() => '');
     throw new NotificationSendError(
-      `Graph sendMail failed (${response.status}): ${detail.slice(0, 500)}`
+      `Graph sendMail failed (${response.status}): ${detail.slice(0, 500)}`,
+      response.status,
+      retryAfterMs(response)
     );
   }
 }
@@ -267,7 +280,9 @@ async function sendThroughGateway(
   if (!response.ok) {
     throw new NotificationSendError(
       `The ${message.channel} gateway refused the message ` +
-        `(HTTP ${response.status}).`
+        `(HTTP ${response.status}).`,
+      response.status,
+      retryAfterMs(response)
     );
   }
 }

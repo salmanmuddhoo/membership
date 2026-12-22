@@ -11,7 +11,13 @@ import {
   MemberConfigError,
   type MemberConfig,
 } from '../config';
-import { channelFor } from '../notifications/channels';
+import { channelFor, NotificationSendError } from '../notifications/channels';
+import {
+  QueueTooLongError,
+  SendGate,
+  sendInTurn,
+  TryAgainError,
+} from './send-gate';
 
 export const CODE_LENGTH = 6;
 export const CODE_TTL_SECONDS = 5 * 60;
@@ -99,6 +105,58 @@ export class CodeDeliveryError extends Error {
   }
 }
 
+// How long one attempt may take before it is given up and tried again. A
+// message that went through all the same arrives twice with the same code.
+const ATTEMPT_MS = 10_000;
+
+// One way out per provider and per process (send-gate.ts), kept for as long
+// as the pace it was made for is the pace asked for.
+const gates = new Map<string, { perSecond: number; gate: SendGate }>();
+function gateFor(name: string, perSecond: number, concurrent: number) {
+  const had = gates.get(name);
+  if (had?.perSecond === perSecond) return had.gate;
+  const gate = new SendGate({ perSecond, concurrent });
+  gates.set(name, { perSecond, gate });
+  return gate;
+}
+
+// Every code goes through here: in turn, tried again when the provider is
+// only busy, and noted in the log with how long it took, which on a busy day
+// is the first thing anyone wants to know.
+async function dispatch(
+  provider: string,
+  gate: SendGate,
+  send: () => Promise<void>,
+  refusal: string
+): Promise<void> {
+  try {
+    const { tries, tookMs } = await sendInTurn(gate, send);
+    console.info(
+      JSON.stringify({ kind: 'member-otp-sent', provider, tries, tookMs })
+    );
+  } catch (error) {
+    console.error(`[member-otp] not sent through ${provider}:`, error);
+    if (error instanceof CodeDeliveryError) throw error;
+    throw new CodeDeliveryError(
+      error instanceof QueueTooLongError
+        ? 'Many members are asking for a code right now. Please try again in ' +
+            'a minute.'
+        : refusal
+    );
+  }
+}
+
+// "Later" is not "no": too many requests, or the provider's own trouble.
+function worthAnotherTry(status: number): boolean {
+  return status === 429 || status >= 500;
+}
+
+// Retry-After in seconds, when the provider gives one.
+function askedToWait(response: Response): number | undefined {
+  const seconds = Number(response.headers.get('retry-after'));
+  return Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : undefined;
+}
+
 // The transport is chosen by configuration, never by the caller: a test
 // environment logs the code, a deployed one posts it to whatever gateway the
 // Society uses, and one with neither configured refuses rather than failing
@@ -124,29 +182,40 @@ export function codeDelivery(
           if (config.otpWebhookToken) {
             headers.authorization = `Bearer ${config.otpWebhookToken}`;
           }
-          let response: Response;
-          try {
-            response = await fetch(config.otpWebhookUrl!, {
-              method: 'POST',
-              headers,
-              body: JSON.stringify({ to, message }),
-            });
-          } catch (error) {
-            console.error('[member-otp] gateway unreachable:', error);
-            throw new CodeDeliveryError('The code could not be sent.');
-          }
-          if (!response.ok) {
-            console.error(
-              `[member-otp] gateway refused: HTTP ${response.status}`
-            );
-            throw new CodeDeliveryError('The code could not be sent.');
-          }
+          await dispatch(
+            'gateway',
+            gateFor('gateway', config.otpPerSecond, 100),
+            async () => {
+              let response: Response;
+              try {
+                response = await fetch(config.otpWebhookUrl!, {
+                  method: 'POST',
+                  headers,
+                  body: JSON.stringify({ to, message }),
+                  signal: AbortSignal.timeout(ATTEMPT_MS),
+                });
+              } catch (error) {
+                throw new TryAgainError(`gateway unreachable: ${error}`);
+              }
+              if (response.ok) return;
+              const refused = `gateway refused: HTTP ${response.status}`;
+              throw worthAnotherTry(response.status)
+                ? new TryAgainError(refused, askedToWait(response))
+                : new Error(refused);
+            },
+            'The code could not be sent.'
+          );
         },
       };
     case 'whatsapp':
       return {
         async send(to, _message, code) {
-          await sendThroughWhatsapp(to, code, config.otpWhatsapp!);
+          await dispatch(
+            'whatsapp',
+            gateFor('whatsapp', config.otpPerSecond, 100),
+            () => sendThroughWhatsapp(to, code, config.otpWhatsapp!),
+            'The code could not be sent.'
+          );
         },
       };
     default:
@@ -171,24 +240,60 @@ export const EMAIL_SUBJECT = 'Your Al Barakah code';
 export function emailCodeDelivery(): CodeDelivery {
   return {
     async send(to, message) {
-      try {
-        await channelFor('email', getNotificationConfig().email).send({
-          channel: 'email',
-          recipient: to,
-          subject: EMAIL_SUBJECT,
-          body:
-            `${message}\n\n` +
-            'If you did not ask for this code, you can ignore this email.',
-        });
-      } catch (error) {
-        console.error('[member-otp] email not sent:', error);
-        throw new CodeDeliveryError(
-          'The code could not be sent by email. Choose WhatsApp, or try ' +
-            'again later.'
-        );
-      }
+      const delivery = getNotificationConfig().email;
+      // Microsoft 365 answers four requests at a time for one mailbox, and
+      // sends about thirty messages a minute from it (docs/launch-day.md):
+      // more at once only collects refusals.
+      const gate =
+        delivery.kind === 'graph'
+          ? gateFor('mailbox', 10, 4)
+          : gateFor('email', 50, 50);
+      await dispatch(
+        'email',
+        gate,
+        async () => {
+          try {
+            await channelFor('email', delivery).send({
+              channel: 'email',
+              recipient: to,
+              subject: EMAIL_SUBJECT,
+              body:
+                `${message}\n\n` +
+                'If you did not ask for this code, you can ignore this email.',
+            });
+          } catch (error) {
+            if (
+              error instanceof NotificationSendError &&
+              error.status !== undefined &&
+              worthAnotherTry(error.status)
+            ) {
+              throw new TryAgainError(error.message, error.retryAfterMs);
+            }
+            throw error;
+          }
+        },
+        'The code could not be sent by email. Choose WhatsApp, or try ' +
+          'again later.'
+      );
     },
   };
+}
+
+// What Meta says when it means "later" rather than "no", whatever the HTTP
+// status: the app's calls (4, 80007) or this number's messages (130429) are
+// coming too fast, or something of theirs is down (131000, 131016). 131056 is
+// too many to this one person, who may have one every six seconds.
+const META_LATER = new Set([4, 80007, 130429, 131000, 131016, 131056]);
+const META_SAME_PERSON = 131056;
+
+function metaErrorCode(body: string): number | undefined {
+  try {
+    const code = (JSON.parse(body) as { error?: { code?: unknown } }).error
+      ?.code;
+    return typeof code === 'number' ? code : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -214,6 +319,7 @@ async function sendThroughWhatsapp(
       `${base}/${version}/${whatsapp.phoneNumberId}/messages`,
       {
         method: 'POST',
+        signal: AbortSignal.timeout(ATTEMPT_MS),
         headers: {
           authorization: `Bearer ${whatsapp.token}`,
           'content-type': 'application/json',
@@ -240,18 +346,26 @@ async function sendThroughWhatsapp(
       }
     );
   } catch (error) {
-    console.error('[member-otp] WhatsApp unreachable:', error);
-    throw new CodeDeliveryError('The code could not be sent.');
+    throw new TryAgainError(`WhatsApp unreachable: ${error}`);
   }
   if (!response.ok) {
     // Meta's body names the reason (an unapproved template, a wrong
     // language, an expired token) and the status alone does not. Whatever
     // it repeats, the code is void: a failed send takes its challenge with it.
     const detail = await response.text().catch(() => '');
-    console.error(
-      `[member-otp] WhatsApp refused: HTTP ${response.status} ` +
-        detail.slice(0, 500)
-    );
-    throw new CodeDeliveryError('The code could not be sent.');
+    const refused =
+      `WhatsApp refused: HTTP ${response.status} ` + detail.slice(0, 500);
+    const code = metaErrorCode(detail);
+    if (
+      code === undefined
+        ? worthAnotherTry(response.status)
+        : META_LATER.has(code)
+    ) {
+      throw new TryAgainError(
+        refused,
+        code === META_SAME_PERSON ? 6_000 : askedToWait(response)
+      );
+    }
+    throw new Error(refused);
   }
 }

@@ -98,6 +98,44 @@ describe('checkRateLimit (S-111)', () => {
     expect(fourth.retryAfterSeconds).toBeGreaterThan(0);
   });
 
+  it('looks without counting', async () => {
+    const { checkRateLimit, peekRateLimit } = await load();
+    const limit = { max: 2, windowSeconds: 3600 };
+    for (let i = 0; i < 5; i++) {
+      expect((await peekRateLimit('peek', limit)).allowed).toBe(true);
+    }
+    await checkRateLimit('peek', 'c', limit);
+    expect(await peekRateLimit('peek', limit)).toMatchObject({
+      allowed: true,
+      remaining: 1,
+    });
+    await checkRateLimit('peek', 'c', limit);
+    const spent = await peekRateLimit('peek', limit);
+    expect(spent.allowed).toBe(false);
+    expect(spent.retryAfterSeconds).toBeGreaterThan(0);
+  });
+
+  it('a sweep for a one-minute window leaves the hourly ones alone', async () => {
+    const { checkRateLimit } = await load();
+    await run(
+      ownerUrl,
+      `insert into rate_limit_window (subject, window_start, request_count)
+       values ('hourly', now() - interval '40 minutes', 5),
+              ('long gone', now() - interval '5 hours', 5)`
+    );
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    try {
+      await checkRateLimit('minute', 'c', { max: 10, windowSeconds: 60 });
+    } finally {
+      vi.mocked(Math.random).mockRestore();
+    }
+    const left = await run(
+      ownerUrl,
+      `select subject from rate_limit_window where subject in ('hourly', 'long gone')`
+    );
+    expect(left.rows.map(r => r.subject)).toEqual(['hourly']);
+  });
+
   it('counts each subject separately', async () => {
     const { checkRateLimit } = await load({ RATE_LIMIT_MAX_REQUESTS: '1' });
     const a = `a-${Math.random()}`;

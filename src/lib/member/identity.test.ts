@@ -557,6 +557,94 @@ describe('asking for too many codes', () => {
   });
 });
 
+// Phones on mobile data share a carrier's few addresses. What one address
+// may do must not be what one person may do.
+describe('many members behind one address', () => {
+  const mast = { ip: '102.115.9.9', correlationId: 'mast' };
+  const signUp = (mobile: string) =>
+    identity.startSignUp({ mobile }, mast, { delivery });
+  const guess = (n: number) =>
+    identity.linkMember(
+      { nic: `G${String(100000000000 + n)}`, abNumber: `AB${70000 + n}` },
+      mast,
+      { delivery }
+    );
+
+  beforeAll(async () => {
+    delete process.env.RATE_LIMIT_DISABLED;
+    await run(ownerUrl, 'truncate rate_limit_window');
+  });
+  afterAll(() => {
+    process.env.RATE_LIMIT_DISABLED = 'true';
+    delete process.env.MEMBER_ADDRESS_LIMIT_PER_HOUR;
+  });
+
+  it('sends every one of them a code, well past the old twenty an hour', async () => {
+    const before = sent.length;
+    await Promise.all(
+      Array.from({ length: 60 }, (_, i) => signUp(`5810 ${String(1000 + i)}`))
+    );
+    expect(sent.length - before).toBe(60);
+  });
+
+  it('still stops an address that keeps naming nobody, and counts only that', async () => {
+    process.env.MEMBER_ADDRESS_LIMIT_PER_HOUR = '3';
+    const right = async () => {
+      await clearCooldowns();
+      return identity.linkMember(
+        { nic: MEMBER.nic, abNumber: MEMBER.abNumber },
+        mast,
+        { delivery }
+      );
+    };
+    try {
+      // Four pairs that name someone cost the address nothing…
+      for (let i = 0; i < 4; i++) {
+        await expect(right()).resolves.toMatchObject({
+          purpose: 'link_member',
+        });
+      }
+      // …three that name nobody are its allowance, and there it ends.
+      for (let n = 0; n < 3; n++) {
+        await expect(guess(n)).rejects.toMatchObject({ code: 'not_found' });
+      }
+      await expect(guess(4)).rejects.toMatchObject({ code: 'rate_limited' });
+    } finally {
+      delete process.env.MEMBER_ADDRESS_LIMIT_PER_HOUR;
+    }
+  });
+
+  it('keeps the low ceiling for codes to numbers abroad', async () => {
+    for (let i = 0; i < 20; i++) await signUp(`+3361234${5000 + i}`);
+    await expect(signUp('+33612346000')).rejects.toMatchObject({
+      code: 'rate_limited',
+    });
+    await expect(signUp('5810 2000')).resolves.toMatchObject({
+      purpose: 'sign_up',
+    });
+  });
+
+  it('holds one member to five an hour from anywhere, as before', async () => {
+    await run(ownerUrl, 'truncate rate_limit_window');
+    for (let i = 0; i < 5; i++) {
+      await clearCooldowns();
+      await identity.linkMember(
+        { nic: MEMBER.nic, abNumber: MEMBER.abNumber },
+        { ip: `10.0.0.${i}`, correlationId: 'x' },
+        { delivery }
+      );
+    }
+    await clearCooldowns();
+    await expect(
+      identity.linkMember(
+        { nic: MEMBER.nic, abNumber: MEMBER.abNumber },
+        { ip: '10.0.0.99', correlationId: 'x' },
+        { delivery }
+      )
+    ).rejects.toMatchObject({ code: 'rate_limited' });
+  });
+});
+
 describe('where the code goes: the phone or email', () => {
   it('sends a link by email to the address on record, and only there', async () => {
     await clearCooldowns();

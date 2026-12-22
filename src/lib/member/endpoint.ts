@@ -19,7 +19,7 @@ import {
 import type { EndpointDescriptor, Endpoint } from '../api/endpoint';
 import { checkRateLimit } from '../api/rate-limit';
 import { ApplicationError } from '../applications/capture';
-import { MemberConfigError } from '../config';
+import { getMemberAddressLimits, MemberConfigError } from '../config';
 import { DatabaseUnavailableError, isInvalidReference } from '../db/pool';
 import { DocumentError } from '../documents/documents';
 import { GraphError, graphFailureMessage } from '../documents/graph';
@@ -59,10 +59,15 @@ export type MemberEndpointHandler<Caller extends 'member' | 'public'> = (
   ctx: MemberRequestContext<Caller>
 ) => Promise<Response>;
 
-// A public endpoint is limited per address, tightly: nothing legitimate
-// calls one often. A member endpoint is limited per session at the staff
-// API's own generous default.
-const PUBLIC_LIMIT = { max: 30, windowSeconds: 60 };
+// A public endpoint is limited per address only against a flood: thousands of
+// phones on mobile data share one address, so a ceiling meant for one caller
+// turned members away in their hundreds (docs/launch-day.md). What guards a
+// code is counted per member and per code (identity.ts). A member endpoint
+// is limited per session at the staff API's own generous default.
+const publicLimit = () => ({
+  max: getMemberAddressLimits().perMinute,
+  windowSeconds: 60,
+});
 
 // Errors the business modules throw, mapped to the envelope. Anything not
 // listed is a defect and becomes internal_error with the detail in the log.
@@ -212,7 +217,7 @@ export function defineMemberEndpoint<Caller extends 'member' | 'public'>(
         limitSubject = `member-session:${member.sessionId}`;
       } else {
         limitSubject = `member-public:${clientIp ?? 'unknown'}`;
-        limit = PUBLIC_LIMIT;
+        limit = publicLimit();
       }
 
       const rate = await checkRateLimit(limitSubject, correlationId, limit);

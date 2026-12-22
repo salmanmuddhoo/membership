@@ -49,12 +49,18 @@ const INCREMENT = `
 // costs nothing on the requests that skip it.
 const SWEEP_PROBABILITY = 0.01;
 
+// Longer than any window in use (an hour is the longest). The table holds
+// windows of every length and does not say which is which, so a sweep on
+// behalf of a one-minute window must not take the hourly ones with it: that
+// quietly forgave every hourly limit a few minutes into the hour.
+const SWEEP_AFTER_SECONDS = 2 * 60 * 60;
+
 async function sweepExpiredWindows(windowSeconds: number): Promise<void> {
   try {
     await query(
       `delete from rate_limit_window
         where window_start < now() - make_interval(secs => $1)`,
-      [windowSeconds * 5]
+      [Math.max(windowSeconds * 5, SWEEP_AFTER_SECONDS)]
     );
   } catch (error) {
     // Housekeeping. A failure here must not affect the request.
@@ -127,5 +133,45 @@ export async function checkRateLimit(
     // already been authorised to do. The failure is logged loudly instead.
     console.error('[rate-limit] check failed, allowing request:', error);
     return { allowed: true, remaining: 0, retryAfterSeconds: 0 };
+  }
+}
+
+/**
+ * Whether a subject has used up its allowance, without counting this look.
+ *
+ * For a limit on what goes wrong rather than on what is asked: the caller
+ * asks this first, and counts (checkRateLimit) only when it does go wrong.
+ * Fails open, as checkRateLimit does and for the same reason.
+ */
+export async function peekRateLimit(
+  subject: string,
+  options: { max: number; windowSeconds: number }
+): Promise<RateLimitResult> {
+  const open = {
+    allowed: true,
+    remaining: options.max,
+    retryAfterSeconds: 0,
+  };
+  if (readEnv('RATE_LIMIT_DISABLED') === 'true') return open;
+  try {
+    const result = await query<{ request_count: number; wait: number }>(
+      `select request_count,
+              extract(epoch from (window_start + make_interval(secs => $2) - now()))::int
+                as wait
+         from rate_limit_window
+        where subject = $1
+          and window_start = to_timestamp(floor(extract(epoch from now()) / $2) * $2)`,
+      [subject, options.windowSeconds]
+    );
+    const row = result.rows[0];
+    if (!row) return open;
+    return {
+      allowed: row.request_count < options.max,
+      remaining: Math.max(0, options.max - row.request_count),
+      retryAfterSeconds: Math.max(1, row.wait),
+    };
+  } catch (error) {
+    console.error('[rate-limit] look failed, allowing request:', error);
+    return open;
   }
 }
