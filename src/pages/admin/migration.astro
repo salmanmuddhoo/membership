@@ -53,7 +53,7 @@ const canMigrate = principal.permissions.has('system.migrate_members');
 // rather than a button that resubmits the whole page.
 if (canMigrate && Astro.url.searchParams.has('template')) {
   const buffer = await buildImportTemplate();
-  return new Response(buffer, {
+  return new Response(new Uint8Array(buffer), {
     headers: {
       'content-type':
         'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
@@ -70,7 +70,7 @@ if (canMigrate && Astro.url.searchParams.has('export')) {
     principal.permissions
   );
   const day = localDay();
-  return new Response(buffer, {
+  return new Response(new Uint8Array(buffer), {
     headers: {
       'content-type':
         'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
