@@ -41,7 +41,7 @@ const canImport = principal.permissions.has('config.manage');
 if (Astro.url.searchParams.has('download')) {
   const file = await exportConfiguration(principal);
   const day = localDay();
-  return new Response(file, {
+  return new Response(new Uint8Array(file), {
     headers: {
       'content-type':
         'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',

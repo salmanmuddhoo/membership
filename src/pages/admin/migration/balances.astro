@@ -34,7 +34,7 @@ const principal = Astro.locals.principal!;
 const canMigrate = principal.permissions.has('system.migrate_members');
 
 if (canMigrate && Astro.url.searchParams.has('template')) {
-  return new Response(await buildBalanceTemplate(), {
+  return new Response(new Uint8Array(await buildBalanceTemplate()), {
     headers: {
       'content-type':
         'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
