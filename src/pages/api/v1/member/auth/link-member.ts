@@ -21,9 +21,9 @@ const endpoint = defineMemberEndpoint(
       'nobody, or a member with nothing on record for the channel chosen, ' +
       'is refused with 404 and a message telling the person to choose the ' +
       'other channel or contact the Al Barakah office. Rate-limited per ' +
-      'NIC, per AB Number and ' +
-      'per address, hit or miss, and one code per AB Number per cooldown ' +
-      'window.',
+      'NIC and per AB Number, hit or miss, and per internet address on the ' +
+      'misses; one code per AB Number per cooldown window. When many ask at ' +
+      'once the answer waits for the code to be sent, up to 40 seconds.',
     tag: 'Member app',
     caller: 'public',
     requestSchema: {

@@ -112,6 +112,11 @@ error.
   `dormancy-detection` daily; `members-backup` at midnight Mauritius time
   (20:00 UTC, from GitHub Actions — `.github/workflows/members-backup.yml`); `job-watch` every few hours.
 
+### Members say no code arrives, or are told to wait
+
+`docs/launch-day.md`, "Watching it" and "Settings that can be turned on the
+day".
+
 ### The application is up but every page is slow
 
 Check the database first. The pool is deliberately small per instance
